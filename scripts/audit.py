@@ -15,8 +15,10 @@ import zipfile
 from xml.etree import ElementTree as ET
 
 import openpyxl
-from openpyxl.formula.translate import Translator
-from openpyxl.utils import get_column_letter
+from openpyxl.formula.tokenizer import Tokenizer
+from openpyxl.formula.translate import TranslatorError, Translator
+from openpyxl.utils import column_index_from_string, get_column_letter
+from openpyxl.utils.cell import range_boundaries
 
 MONTHS = ['январь', 'февраль', 'март', 'апрель', 'май', 'июнь', 'июль',
           'август', 'сентябрь', 'октябрь', 'ноябрь', 'декабрь']
@@ -379,6 +381,149 @@ def check_repeated_entries(wbf, layouts):
             add(1, 'Расходы', '', f'возможный дубль {f}: {", ".join(cells)} (проверить по чекам)')
 
 
+def some(items, limit=8):
+    return ', '.join(items[:limit]) + (f' и ещё {len(items) - limit}' if len(items) > limit else '')
+
+
+def check_hidden(wbf):
+    """Скрытые листы, строки и столбцы с данными: они входят в итоги, но на экране их не видно."""
+    for ws in wbf.worksheets:
+        filled = [c for row in ws.iter_rows() for c in row if c.value not in (None, '')]
+        if ws.sheet_state != 'visible':
+            add(3, ws.title, '', f'лист скрыт, заполненных ячеек: {len(filled)}')
+            continue
+        used_rows = {c.row for c in filled}
+        used_cols = {c.column for c in filled}
+        rows = sorted(r for r, d in ws.row_dimensions.items() if (d.hidden or d.height == 0) and r in used_rows)
+        cols = set()
+        for letter, d in ws.column_dimensions.items():
+            if d.hidden:  # одна запись может покрывать несколько столбцов подряд
+                first = d.min or column_index_from_string(letter)
+                cols.update(c for c in used_cols if first <= c <= (d.max or first))
+        if rows:
+            add(3, ws.title, '', f'скрытые строки с данными: {some([str(r) for r in rows])}')
+        if cols:
+            add(3, ws.title, '', f'скрытые столбцы с данными: {some([get_column_letter(c) for c in sorted(cols)])}')
+
+
+def formula_tokens(formula):
+    return [t for t in Tokenizer(formula).items if t.type != 'WHITE-SPACE']
+
+
+def check_constants(wbf):
+    """Числа, участвующие в арифметике формулы со ссылками (ставки, делители, поправки)."""
+    places = collections.defaultdict(list)
+    for ws in wbf.worksheets:
+        for row in ws.iter_rows():
+            for c in row:
+                if not is_formula(c.value):
+                    continue
+                tokens = formula_tokens(c.value)
+                if not any(t.type == 'OPERAND' and t.subtype == 'RANGE' for t in tokens):
+                    continue  # =100+200 это ручной ввод
+                for i, t in enumerate(tokens):
+                    if t.type != 'OPERAND' or t.subtype != 'NUMBER' or float(t.value) in (0, 1):
+                        continue
+                    around = tokens[max(i - 1, 0):i] + tokens[i + 1:i + 2]
+                    if any(n.type == 'OPERATOR-INFIX' and n.value in '+-*/^' for n in around):
+                        places[t.value].append(f'{ws.title}!{c.coordinate} {c.value}')
+    for value, cells in places.items():
+        add(3, 'Формулы', '', f'число {value} вписано внутрь формулы, ячеек {len(cells)}: {some(cells, 6)}')
+
+
+def references(formula, sheet, wbf):
+    for t in formula_tokens(formula):
+        if t.type != 'OPERAND' or t.subtype != 'RANGE':
+            continue
+        target, _, area = t.value.rpartition('!')
+        target = target.strip("'") or sheet
+        if target not in wbf.sheetnames:
+            continue
+        try:
+            c1, r1, c2, r2 = range_boundaries(area.replace('$', ''))
+        except (ValueError, TypeError):
+            continue  # именованный диапазон
+        yield target, c1 or 1, r1 or 1, c2 or wbf[target].max_column, r2 or wbf[target].max_row
+
+
+def check_circular(wbf):
+    """Циклические ссылки: формула прямо или через другие ячейки зависит от самой себя."""
+    cells = {(ws.title, c.row, c.column): c.value
+             for ws in wbf.worksheets for row in ws.iter_rows() for c in row if is_formula(c.value)}
+    by_sheet = collections.defaultdict(list)
+    for key in cells:
+        by_sheet[key[0]].append(key)
+    graph = {}
+    for key, formula in cells.items():
+        graph[key] = [k for s, c1, r1, c2, r2 in references(formula, key[0], wbf)
+                      for k in by_sheet[s] if r1 <= k[1] <= r2 and c1 <= k[2] <= c2]
+
+    # алгоритм Тарьяна без рекурсии
+    index, low, stack, on_stack = {}, {}, [], set()
+    for root in graph:
+        if root in index:
+            continue
+        work = [(root, iter(graph[root]))]
+        index[root] = low[root] = len(index)
+        stack.append(root)
+        on_stack.add(root)
+        while work:
+            node, edges = work[-1]
+            child = next(edges, None)
+            if child is None:
+                work.pop()
+                if work:
+                    parent = work[-1][0]
+                    low[parent] = min(low[parent], low[node])
+                if low[node] == index[node]:
+                    loop = []
+                    while True:
+                        k = stack.pop()
+                        on_stack.discard(k)
+                        loop.append(k)
+                        if k == node:
+                            break
+                    if len(loop) > 1 or node in graph[node]:
+                        names = [f'{s}!{get_column_letter(c)}{r}' for s, r, c in sorted(loop)]
+                        add(1, 'Формулы', '', f'циклическая ссылка: {some(names)}')
+            elif child not in index:
+                index[child] = low[child] = len(index)
+                stack.append(child)
+                on_stack.add(child)
+                work.append((child, iter(graph[child])))
+            elif child in on_stack:
+                low[node] = min(low[node], index[child])
+
+
+def check_typed_between_formulas(wbf):
+    """Число там, где соседи с двух сторон считаются одной и той же формулой."""
+    def shape(ws, r, c):
+        if r < 1 or c < 1:
+            return None
+        cell = ws.cell(r, c)
+        f = cell.value
+        if not is_formula(f) or not re.search(r'[A-Z]+\$?\d', f):
+            return None
+        try:
+            return Translator(f, origin=cell.coordinate).translate_formula('Z500')
+        except TranslatorError:
+            return None
+
+    for ws in wbf.worksheets:
+        numbers = [c for row in ws.iter_rows() for c in row if is_num(c.value)]
+        for c in numbers:
+            if any(line.startswith(f'{ws.title}!{c.coordinate}:') and 'вписан' in line for line in found[1]):
+                continue
+            for a, b, label in (((c.row - 1, c.column), (c.row + 1, c.column), 'в столбце'),
+                                ((c.row, c.column - 1), (c.row, c.column + 1), 'в строке')):
+                left, right = shape(ws, *a), shape(ws, *b)
+                if left and left == right:
+                    add(1, ws.title, c.coordinate,
+                        f'вписано число {c.value}, а соседние ячейки {label} считаются формулой '
+                        f'({ws.cell(*a).value})')
+                    break
+
+
 def dump(wbf, wbv, sheet, area=None):
     for row in (wbf[sheet][area] if area else wbf[sheet].iter_rows()):
         out = []
@@ -437,6 +582,10 @@ def main():
         check_ranges(ws.title, ws)
     banks = [(n, b) for n in ordered if (b := bank_layout(wbv[n]))]
     check_bank(banks, wbf, wbv)
+    check_typed_between_formulas(wbf)
+    check_circular(wbf)
+    check_constants(wbf)
+    check_hidden(wbf)
     by_month = {wbv[n].cell(2, 1).value.month: n for n in ordered}
     for name in other:
         check_summary(name, wbf[name], wbv[name], by_month)
