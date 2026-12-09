@@ -247,6 +247,12 @@ def check_bank(months, wbf, wbv):
             diff = str(ws.cell(b['fact'] + 1, c).value)
             if re.fullmatch(rf'={L}\d+\+{L}\d+', diff):
                 add(1, name, f'{L}{b["fact"] + 1}', f'строка разницы складывает вместо вычитания ({diff})')
+        copied = [f'{get_column_letter(c)}{b["fact"]}' for head, c in b['cols'].items()
+                  if head != 'итого' and str(ws.cell(b['fact'], c).value).replace('$', '')
+                  == f'={get_column_letter(c)}{b["end"]}']
+        if copied:
+            add(1, name, ', '.join(copied),
+                'фактический остаток взят формулой из расчётного: сверкой это не является')
         if total_col:
             own = get_column_letter(total_col)
             formula = str(ws.cell(b['fact'], total_col).value)
@@ -517,7 +523,8 @@ def check_typed_between_formulas(wbf):
             for a, b, label in (((c.row - 1, c.column), (c.row + 1, c.column), 'в столбце'),
                                 ((c.row, c.column - 1), (c.row, c.column + 1), 'в строке')):
                 left, right = shape(ws, *a), shape(ws, *b)
-                if left and left == right:
+                # соседи вида =C89 это копии одной ячейки: число между ними и есть настоящий ввод
+                if left and left == right and not re.fullmatch(r'=\$?[A-Z]+\$?\d+', left):
                     add(1, ws.title, c.coordinate,
                         f'вписано число {c.value}, а соседние ячейки {label} считаются формулой '
                         f'({ws.cell(*a).value})')
